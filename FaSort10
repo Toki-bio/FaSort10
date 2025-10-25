@@ -1,0 +1,54 @@
+#/bin/sh
+# sort bank of sequences ($2) with .bnk extension by highest ssearch36 bitscore value into groups according to consensus sequences ($1)
+# groups consensuses are in fasta format, named g1, g2 etc
+
+if [[ $# -eq 0 ]] ; then
+    echo 'No arguments supplied!'
+    echo 'sort sequences ($2) by highest ssearch36 bitscore value into groups according to consensus sequences ($1)'
+    exit 1
+fi
+
+Nseq=$(awk '/>/' $2 | wc -l | awk '{print $1}')
+echo $Nseq
+if [[ $Nseq -le 20000 ]];
+    then
+        echo "less than 20000 sequences, working"
+        cp $2 $2".part_0.bnk"
+    else
+        echo "more than 20000 sequences, splitting"
+        seqkit split -s 20000 $2 -O ./
+fi
+echo searching
+for n in {1..10}; do
+    echo "Cycle $n"
+        for i in *.part_*; do
+            echo "working on $i"
+            ssearch36 -g -3 -T 24 -Q -n -z 11 -E 2 -w 95 -W 70 -m 8 $1 $i 3 |
+            awk '{if ($8>$7) print}' |
+            sort -k 2,2 -r -k 12,12 >>score
+#     awk '$12>max[$2]{max[$2]=$12; row[$2]=$0} END{for (i in row) print row[i]}' >> scores.s
+        done
+done
+
+sort -V -k 2,2 -k 12,12nr score | awk '{count[$2]++; if (count[$2] <= 10) print}' | awk '{
+    # Count occurrences of $1 for each unique $2
+    count[$2][$1]++;
+}
+END {
+    for (entry in count) {
+        # Prepare output for each unique $2
+        output = entry " "
+        for (group in count[entry]) {
+            output = output group "_" count[entry][group] "_"
+        }
+        # Remove the last underscore
+        sub(/_$/, "", output)
+        print output
+    }
+}' > score_top.txt
+
+awk '{print $1 >> $2".group"}' score_top.txt
+
+for i in *.group; do
+    seqkit grep -f $i $2 > $i.bnk;
+done
