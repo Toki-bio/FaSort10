@@ -176,7 +176,7 @@ run_assignment(){
     }
     END{
       for(seq in best_cons){
-        printf "%s\t%s\t%.6f\n", seq, best_cons[seq], best_bs[seq]
+        printf "%s\t%s\t%d\n", seq, best_cons[seq], int(best_bs[seq]+0.5)
       }
     }' "$TMPDIR/raw_${cycle}.m8" >> "$TMPDIR/votes.tsv"
   done
@@ -212,7 +212,7 @@ run_assignment(){
   }
   END{
     for(seq in best_cons){
-      printf "%s\t%s\t%.6f\t10\n", seq, best_cons[seq], best_bs[seq]
+      printf "%s\t%s\t%d\t10\n", seq, best_cons[seq], int(best_bs[seq]+0.5)
     }
   }' "$TMPDIR/vote_summary.tsv" | sort -k2,2 -k3,3nr > "$TMPDIR/unanimous.tsv"
   
@@ -235,7 +235,7 @@ run_assignment(){
     cnt="$(awk 'END{print NR}' "$TMPDIR/${cons}.bitscores")"
     
     if [[ ${cnt:-0} -lt 1 ]]; then
-      printf "%s\t%.6f\t%.6f\n" "$cons" 0 0 >> "$TMPDIR/thresholds.tsv"
+      printf "%s\t%d\t%d\n" "$cons" 0 0 >> "$TMPDIR/thresholds.tsv"
       continue
     fi
     
@@ -246,9 +246,9 @@ run_assignment(){
     
     # Threshold = MIN_REL_BITSCORE × N-th best bitscore
     local threshold
-    threshold="$(awk -v x="$nth_bitscore" -v m="$MIN_REL_BITSCORE" 'BEGIN{printf "%.6f", x*m}')"
+    threshold="$(awk -v x="$nth_bitscore" -v m="$MIN_REL_BITSCORE" 'BEGIN{printf "%d", int(x*m+0.5)}')"
     
-    printf "%s\t%.6f\t%.6f\n" "$cons" "$nth_bitscore" "$threshold" >> "$TMPDIR/thresholds.tsv"
+    printf "%s\t%d\t%d\n" "$cons" "$nth_bitscore" "$threshold" >> "$TMPDIR/thresholds.tsv"
   done < "$TMPDIR/consensus_list.txt"
   
   # Apply thresholds to determine final assignments
@@ -271,7 +271,7 @@ run_assignment(){
       status = "rejected_low_bitscore"
     }
     
-    printf "%s\t%s\t%.6f\t%d\t%s\t%.6f\n", seq, cons, bs, votes, status, threshold[cons]
+    printf "%s\t%s\t%d\t%d\t%s\t%d\n", seq, cons, bs, votes, status, threshold[cons]
   }' "$TMPDIR/thresholds.tsv" "$TMPDIR/unanimous.tsv" > "$TMPDIR/assignment_details.tsv"
   
   # Extract assigned sequence IDs
@@ -295,7 +295,7 @@ run_assignment(){
       split(name, a, " ")
       seqid = a[1]
       if(seqid in cons){
-        printf ">%s|%s|%.2f\n", seqid, cons[seqid], bs[seqid]
+        printf ">%s|%s|%d\n", seqid, cons[seqid], bs[seqid]
         in_assigned = 1
       } else {
         in_assigned = 0
@@ -321,6 +321,51 @@ run_assignment(){
   fi
   unassigned_count="$(count_fasta "$OUTDIR/unassigned.fasta")"
   
+  # Split assigned sequences into per-subfamily FASTA files
+  log "Splitting assigned sequences into per-subfamily FASTA files..."
+  mkdir -p "$OUTDIR/subfamilies"
+  
+  if [[ $assigned_count -gt 0 ]]; then
+    # Get list of unique subfamilies
+    awk '$5=="assigned"{print $2}' "$TMPDIR/assignment_details.tsv" | sort -u > "$TMPDIR/subfamily_list.txt"
+    
+    while IFS= read -r subfamily; do
+      [[ -z "$subfamily" ]] && continue
+      
+      # Get sequence IDs for this subfamily
+      awk -v sf="$subfamily" '$5=="assigned" && $2==sf{print $1}' "$TMPDIR/assignment_details.tsv" \
+        > "$TMPDIR/${subfamily}.ids"
+      
+      # Extract sequences with renamed headers
+      awk 'BEGIN{FS="\t"}
+      NR==FNR{
+        cons[$1] = $2
+        bs[$1] = $3
+        next
+      }
+      /^>/{
+        name = substr($0, 2)
+        split(name, a, " ")
+        seqid = a[1]
+        if(seqid in cons && cons[seqid] == SUBFAMILY){
+          printf ">%s|%s|%d\n", seqid, cons[seqid], bs[seqid]
+          in_subfamily = 1
+        } else {
+          in_subfamily = 0
+        }
+        next
+      }
+      {
+        if(in_subfamily) print
+      }' SUBFAMILY="$subfamily" "$TMPDIR/assignment_details.tsv" "$TMPDIR/sines_clean.fa" \
+        > "$OUTDIR/subfamilies/${subfamily}.fasta"
+      
+      local count
+      count="$(count_fasta "$OUTDIR/subfamilies/${subfamily}.fasta")"
+      log "  ${subfamily}: $count sequences"
+    done < "$TMPDIR/subfamily_list.txt"
+  fi
+  
   # Generate statistics
   log "Generating statistics..."
   
@@ -336,7 +381,10 @@ run_assignment(){
       cons = $1
       topN = $2
       thr = $3
-      printf "%s\t%d\t%.6f\t%.6f\n", cons, (cons in count ? count[cons] : 0), topN, thr
+      c = (cons in count ? count[cons] : 0)
+      if(c > 0){
+        printf "%s\t%d\t%d\t%d\n", cons, c, topN, thr
+      }
     }' "$TMPDIR/assignment_details.tsv" "$TMPDIR/thresholds.tsv"
   } | sort -k2,2nr -k1,1 > "$OUTDIR/assignment_stats.tsv"
   
@@ -371,10 +419,11 @@ run_assignment(){
     awk 'NR>1{printf "  %-20s %6d\n", $1, $2}' "$OUTDIR/assignment_stats.tsv"
     echo
     echo "Output Files:"
-    echo "  assigned.fasta       - Assigned sequences with headers: >seqID|subfamily|bitscore"
-    echo "  unassigned.fasta     - Sequences that failed assignment"
-    echo "  assignment_stats.tsv - Statistics per subfamily"
-    echo "  assignment_full.tsv  - Detailed assignment info for all sequences"
+    echo "  assigned.fasta         - All assigned sequences with headers: >seqID|subfamily|bitscore"
+    echo "  unassigned.fasta       - Sequences that failed assignment"
+    echo "  assignment_stats.tsv   - Statistics per subfamily"
+    echo "  assignment_full.tsv    - Detailed assignment info for all sequences"
+    echo "  subfamilies/           - Directory with per-subfamily FASTA files"
     echo
   } > "$OUTDIR/summary.txt"
   
